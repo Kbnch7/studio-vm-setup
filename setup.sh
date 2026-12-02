@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Public launcher. Cloud credentials and installer decryption keys are never embedded here.
 set -Eeuo pipefail
-if (( EUID == 0 )); then
-  printf '%s\n' 'Запусти скрипт обычным пользователем внутри Xfce, без sudo перед bash.' >&2
-  exit 1
-fi
 if ! command -v python3 >/dev/null 2>&1; then
-  sudo apt-get update
-  sudo apt-get install -y python3 ca-certificates
+  if (( EUID == 0 )); then
+    apt-get update
+    apt-get install -y python3 ca-certificates
+  else
+    sudo apt-get update
+    sudo apt-get install -y python3 ca-certificates
+  fi
 fi
 exec /usr/bin/python3 - "$@" <<'STUDIO_BOOTSTRAP_PYTHON'
 import argparse
@@ -66,6 +67,41 @@ def run(command, **kwargs):
         raise SetupError(f'Команда {command[0]} завершилась с ошибкой {error.returncode}.') from None
 
 
+def admin_command(command):
+    return list(command) if os.geteuid() == 0 else ['sudo', *command]
+
+
+def admin_run(command, **kwargs):
+    return run(admin_command(command), **kwargs)
+
+
+def root_desktop_environment(proc=Path('/proc'), uid=0):
+    """Accept root's own desktop; sudo inside another user's Xfce is a different session."""
+    sessions = []
+    wanted = {'DISPLAY', 'XAUTHORITY', 'DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR',
+              'XDG_SESSION_TYPE', 'XDG_CURRENT_DESKTOP'}
+    for process in proc.glob('[0-9]*'):
+        try:
+            if process.stat().st_uid != uid or (process / 'comm').read_text().strip() != 'xfce4-session':
+                continue
+            environment = {}
+            for entry in (process / 'environ').read_bytes().split(b'\0'):
+                key, separator, value = entry.partition(b'=')
+                name = key.decode(errors='replace')
+                if separator and name in wanted:
+                    environment[name] = value.decode()
+            if environment.get('DISPLAY'):
+                sessions.append(environment)
+        except (OSError, ValueError):
+            continue
+    if not sessions or len({e['DISPLAY'] for e in sessions}) != 1:
+        raise SetupError('Для запуска от root нужен открытый рабочий стол Xfce самого root. В обычном сеансе запускай команду без sudo перед bash.')
+    environment = sessions[0]
+    if os.getenv('DISPLAY') != environment['DISPLAY'] or Path.home() != Path(pwd.getpwuid(uid).pw_dir):
+        raise SetupError('Открой терминал именно в рабочем столе root: адрес экрана или домашняя папка относятся к другому пользователю.')
+    return environment
+
+
 def private_directory(path):
     path = Path(path)
     if path.is_symlink():
@@ -99,8 +135,8 @@ def read_private(path):
 
 
 def preflight(args):
-    if platform.system() != 'Linux' or platform.machine() not in {'x86_64', 'amd64'} or os.geteuid() == 0:
-        raise SetupError('Нужен обычный пользователь Linux x86_64 внутри графического сеанса Xfce.')
+    if platform.system() != 'Linux' or platform.machine() not in {'x86_64', 'amd64'}:
+        raise SetupError('Нужен Linux x86_64 внутри графического сеанса Xfce.')
     if sys.version_info < (3, 11):
         raise SetupError('Нужен Python 3.11 или новее.')
     release = {}
@@ -110,11 +146,15 @@ def preflight(args):
             release[key] = ' '.join(shlex.split(value))
     if release.get('ID') != 'debian' or release.get('VERSION_ID') not in {'12', '13'}:
         raise SetupError('Этот скрипт рассчитан на Debian 12/13 с Xfce.')
+    if os.geteuid() == 0:
+        os.environ.update(root_desktop_environment())
     desktop = (os.getenv('XDG_CURRENT_DESKTOP', '') + ':' + os.getenv('DESKTOP_SESSION', '')).lower()
     if os.getenv('XDG_SESSION_TYPE') != 'x11' or 'xfce' not in desktop or not os.getenv('DISPLAY'):
         raise SetupError('Открой терминал внутри рабочего стола Xfce/X11.')
-    if not shutil.which('sudo') or not shutil.which('systemctl'):
-        raise SetupError('Для настройки нужны sudo и systemd.')
+    if not shutil.which('systemctl'):
+        raise SetupError('Для настройки нужен Linux с systemd.')
+    if os.geteuid() != 0 and not shutil.which('sudo'):
+        raise SetupError('Для настройки обычному пользователю нужен sudo.')
     result = subprocess.run(['systemctl', '--user', 'show-environment'], capture_output=True)
     if result.returncode:
         raise SetupError('Не найден пользовательский сеанс systemd. Войди в Xfce обычным способом.')
@@ -131,11 +171,14 @@ def install_dependencies(version, skip_upgrade):
                 'wmctrl', 'x11-utils', 'x11-xserver-utils', 'xfconf', 'tesseract-ocr', 'tesseract-ocr-eng',
                 'gcc', 'make', 'libc6-dev', 'libgl1', 'libegl1', 'libopengl0', 'libxkbcommon-x11-0',
                 'libxcb-cursor0', 'libpulse0', 'libasound2t64' if version >= 13 else 'libasound2']
-    run(['sudo', '-v'])
-    run(['sudo', 'apt-get', 'update'])
+    if os.geteuid() == 0:
+        packages.append('pamtester')
+    if os.geteuid() != 0:
+        run(['sudo', '-v'])
+    admin_run(['apt-get', 'update'])
     if not skip_upgrade:
-        run(['sudo', 'env', 'DEBIAN_FRONTEND=noninteractive', 'apt-get', 'upgrade', '-y'])
-    run(['sudo', 'env', 'DEBIAN_FRONTEND=noninteractive', 'apt-get', 'install', '-y', *packages])
+        admin_run(['env', 'DEBIAN_FRONTEND=noninteractive', 'apt-get', 'upgrade', '-y'])
+    admin_run(['env', 'DEBIAN_FRONTEND=noninteractive', 'apt-get', 'install', '-y', *packages])
 
 
 class Cloud:
@@ -305,21 +348,47 @@ def unpack_package(archive, destination):
     return destination / 'Studio'
 
 
+def root_autologin_profile(original):
+    """Keep the distro's account/session rules in a separate, root-only PAM service."""
+    pattern = r'(?m)^([ \t]*auth[ \t]+(?:required|requisite)[ \t]+pam_succeed_if\.so[ \t]+)user[ \t]+!=[ \t]+root(\b[^\n]*)$'
+    profile = re.sub(pattern, r'\1user = root\2', original)
+    active = '\n'.join(line for line in profile.splitlines() if not line.lstrip().startswith('#'))
+    if re.search(r'\buser\s+!=\s+root\b', active):
+        raise SetupError('В LightDM нестандартный запрет root. Автовход не изменён; для установки используй --skip-autologin.')
+    return '# Studio root desktop autologin\nauth requisite pam_succeed_if.so user = root quiet_success\n' + profile
+
+
+def install_system_file(source, destination, backup_name):
+    target = Path(destination)
+    if target.exists() and target.read_bytes() != source.read_bytes():
+        admin_run(['install', '-d', '-m', '700', '/var/backups/studio-vm-setup'])
+        admin_run(['cp', '--no-clobber', destination, '/var/backups/studio-vm-setup/' + backup_name])
+    admin_run(['install', '-d', str(target.parent)])
+    admin_run(['install', '-m', '644', str(source), destination])
+
+
 def configure_system(args, username, work):
     if not args.skip_autologin:
         target = '/etc/lightdm/lightdm.conf.d/60-studio-autologin.conf'
         source = work / 'autologin.conf'
-        source.write_text(f'[Seat:*]\nautologin-user={username}\nautologin-user-timeout=0\nautologin-session=xfce\n')
-        if Path(target).exists() and Path(target).read_bytes() != source.read_bytes():
-            run(['sudo', 'install', '-d', '-m', '700', '/var/backups/studio-vm-setup'])
-            run(['sudo', 'cp', '--no-clobber', target, '/var/backups/studio-vm-setup/autologin.conf.before'])
-        run(['sudo', 'install', '-d', '/etc/lightdm/lightdm.conf.d'])
-        run(['sudo', 'install', '-m', '644', str(source), target])
+        service = ''
+        if username == 'root':
+            if os.geteuid() != 0:
+                raise SetupError('Настройка сеанса root доступна только из самого root-сеанса.')
+            name = 'studio-lightdm-root-autologin'
+            pam = work / 'root-autologin.pam'
+            pam.write_text(root_autologin_profile(Path('/etc/pam.d/lightdm-autologin').read_text()))
+            install_system_file(pam, '/etc/pam.d/' + name, 'root-autologin.pam.before')
+            # Validate the actual local PAM stack before selecting it for the next boot.
+            run(['pamtester', name, 'root', 'authenticate', 'acct_mgmt'], stdout=subprocess.DEVNULL)
+            service = 'pam-autologin-service=' + name + '\n'
+        source.write_text(f'[Seat:*]\nautologin-user={username}\nautologin-user-timeout=0\nautologin-session=xfce\n' + service)
+        install_system_file(source, target, 'autologin.conf.before')
     if not args.skip_idle:
-        run(['sudo', 'systemctl', 'mask', 'sleep.target', 'suspend.target', 'hibernate.target', 'hybrid-sleep.target'])
+        admin_run(['systemctl', 'mask', 'sleep.target', 'suspend.target', 'hibernate.target', 'hybrid-sleep.target'])
     if not args.skip_ssh:
-        run(['sudo', 'env', 'DEBIAN_FRONTEND=noninteractive', 'apt-get', 'install', '-y', 'openssh-server'])
-        run(['sudo', 'systemctl', 'enable', '--now', 'ssh.service'])
+        admin_run(['env', 'DEBIAN_FRONTEND=noninteractive', 'apt-get', 'install', '-y', 'openssh-server'])
+        admin_run(['systemctl', 'enable', '--now', 'ssh.service'])
 
 
 def setup_tailscale(work):
@@ -333,8 +402,8 @@ def setup_tailscale(work):
         path = work / 'tailscale-install.sh'
         path.write_bytes(script)
         path.chmod(0o600)
-        run(['sudo', '/bin/sh', str(path)])
-    run(['sudo', 'systemctl', 'enable', '--now', 'tailscaled.service'])
+        admin_run(['/bin/sh', str(path)])
+    admin_run(['systemctl', 'enable', '--now', 'tailscaled.service'])
     result = subprocess.run(['tailscale', 'status', '--json'], text=True, capture_output=True, timeout=15)
     state = json.loads(result.stdout)
     if state.get('BackendState') == 'Running':
@@ -343,7 +412,7 @@ def setup_tailscale(work):
     if state.get('BackendState') == 'NeedsMachineAuth':
         progress('Tailscale ожидает подтверждения устройства в панели администратора Tailscale.')
         return
-    command = ['sudo', 'tailscale', 'up', '--json', '--timeout=5s']
+    command = admin_command(['tailscale', 'up', '--json', '--timeout=5s'])
     if state.get('BackendState') == 'NeedsLogin':
         command.append('--accept-dns=false')
     result = subprocess.run(command, text=True, capture_output=True, timeout=30)
@@ -363,7 +432,7 @@ def setup_tailscale(work):
         if shutil.which('xdg-open'):
             subprocess.Popen(['xdg-open', url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     elif result.returncode:
-        raise SetupError('Tailscale установлен, но вход не начат. Выполни sudo tailscale up.')
+        raise SetupError('Tailscale установлен, но вход не начат. Выполни ' + shlex.join(admin_command(['tailscale', 'up'])) + '.')
 
 
 def main(argv=None):

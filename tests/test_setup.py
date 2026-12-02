@@ -40,9 +40,71 @@ class BootstrapTests(unittest.TestCase):
     def test_shell_syntax(self):
         self.assertEqual(subprocess.run(['bash', '-n', str(SCRIPT)], capture_output=True).returncode, 0)
 
-    def test_root_entry_point_is_rejected(self):
-        self.assertIn('if (( EUID == 0 ))', SCRIPT.read_text())
-        self.assertIn('os.geteuid() == 0', SOURCE)
+    def test_root_installs_dependencies_without_sudo(self):
+        with patch.object(client.os, 'geteuid', return_value=0), patch.object(client, 'run') as command:
+            client.install_dependencies(12, True)
+        calls = [call.args[0] for call in command.call_args_list]
+        self.assertEqual(calls[0], ['apt-get', 'update'])
+        self.assertTrue(all('sudo' not in args for args in calls))
+        self.assertIn('pamtester', calls[-1])
+
+    def test_regular_user_still_uses_sudo(self):
+        with patch.object(client.os, 'geteuid', return_value=1000), patch.object(client, 'run') as command:
+            client.install_dependencies(13, True)
+        calls = [call.args[0] for call in command.call_args_list]
+        self.assertEqual(calls[0], ['sudo', '-v'])
+        self.assertTrue(all(args[0] == 'sudo' for args in calls))
+        self.assertIn('libasound2t64', calls[-1])
+
+    def test_root_session_requires_a_desktop_owned_by_the_same_identity(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {'DISPLAY': ':71'}):
+            proc = Path(directory)
+            desktop = proc / '123';desktop.mkdir()
+            (desktop/'comm').write_text('xfce4-session\n')
+            (desktop/'environ').write_bytes(b'DISPLAY=:71\0DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/test/bus\0')
+            self.assertEqual(client.root_desktop_environment(proc, uid=os.getuid())['DISPLAY'], ':71')
+            with self.assertRaises(client.SetupError):
+                client.root_desktop_environment(proc, uid=os.getuid()+1)
+            with patch.dict(os.environ, {'DISPLAY': ':72'}), self.assertRaises(client.SetupError):
+                client.root_desktop_environment(proc, uid=os.getuid())
+
+    def test_ambiguous_graphical_sessions_are_rejected(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {'DISPLAY': ':71'}):
+            proc=Path(directory)
+            for ident,display in [('123', ':71'),('456', ':72')]:
+                desktop=proc/ident;desktop.mkdir()
+                (desktop/'comm').write_text('xfce4-session\n')
+                (desktop/'environ').write_bytes(('DISPLAY='+display+'\0').encode())
+            with self.assertRaises(client.SetupError):client.root_desktop_environment(proc,uid=os.getuid())
+
+    def test_root_autologin_keeps_account_checks_and_is_restricted_to_root(self):
+        original='# Original distro policy\nauth required pam_succeed_if.so user != root quiet_success\nauth required pam_permit.so\n@include common-account\n@include common-session\n'
+        profile=client.root_autologin_profile(original)
+        self.assertIn('auth requisite pam_succeed_if.so user = root quiet_success', profile)
+        self.assertNotIn('user != root', profile)
+        self.assertIn('@include common-account',profile)
+        self.assertIn('@include common-session',profile)
+        self.assertIn('user != root',original)
+
+    def test_root_autologin_does_not_remove_an_unrecognized_pam_rule(self):
+        original='auth [success=1 default=bad] pam_succeed_if.so user != root\n'
+        with self.assertRaises(client.SetupError):client.root_autologin_profile(original)
+
+    def test_existing_unrestricted_pam_template_is_still_scoped_to_root(self):
+        profile=client.root_autologin_profile('auth required pam_permit.so\n@include common-account\n')
+        self.assertIn('auth requisite pam_succeed_if.so user = root quiet_success',profile)
+
+    def test_unprivileged_user_cannot_configure_root_autologin(self):
+        with tempfile.TemporaryDirectory() as directory,patch.object(client.os,'geteuid',return_value=1000), \
+             patch.object(client,'install_system_file') as install,self.assertRaises(client.SetupError):
+            client.configure_system(SimpleNamespace(skip_autologin=False), 'root', Path(directory))
+        install.assert_not_called()
+
+    def test_regular_autologin_does_not_change_pam_configuration(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(client,'install_system_file') as install:
+            client.configure_system(SimpleNamespace(skip_autologin=False,skip_idle=True,skip_ssh=True),'studio',Path(directory))
+            self.assertEqual(install.call_args.args[1],'/etc/lightdm/lightdm.conf.d/60-studio-autologin.conf')
+            self.assertNotIn('pam-autologin-service',install.call_args.args[0].read_text())
 
     def test_https_is_required_and_no_credentials_can_be_hidden_in_url(self):
         for url in ['http://cloud.test', 'https://name:password@cloud.test', 'https://cloud.test/path', 'https://cloud.test?token=x', 'https://cloud.test#fragment']:
