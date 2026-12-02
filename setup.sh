@@ -75,11 +75,17 @@ def admin_run(command, **kwargs):
     return run(admin_command(command), **kwargs)
 
 
+def display_identity(display):
+    # X11's default screen can be written as :0 or :0.0. Keep server/transport and
+    # non-default screen names distinct so another session is never selected.
+    return re.sub(r'(:[0-9]+)\.0$', r'\1', display or '')
+
+
 def root_desktop_environment(proc=Path('/proc'), uid=0):
     """Accept root's own desktop; sudo inside another user's Xfce is a different session."""
     sessions = []
     wanted = {'DISPLAY', 'XAUTHORITY', 'DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR',
-              'XDG_SESSION_TYPE', 'XDG_CURRENT_DESKTOP'}
+              'XDG_SESSION_TYPE', 'XDG_CURRENT_DESKTOP', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME'}
     for process in proc.glob('[0-9]*'):
         try:
             if process.stat().st_uid != uid or (process / 'comm').read_text().strip() != 'xfce4-session':
@@ -94,11 +100,17 @@ def root_desktop_environment(proc=Path('/proc'), uid=0):
                 sessions.append(environment)
         except (OSError, ValueError):
             continue
-    if not sessions or len({e['DISPLAY'] for e in sessions}) != 1:
+    if not sessions or len({display_identity(e['DISPLAY']) for e in sessions}) != 1:
         raise SetupError('Для запуска от root нужен открытый рабочий стол Xfce самого root. В обычном сеансе запускай команду без sudo перед bash.')
     environment = sessions[0]
-    if os.getenv('DISPLAY') != environment['DISPLAY'] or Path.home() != Path(pwd.getpwuid(uid).pw_dir):
-        raise SetupError('Открой терминал именно в рабочем столе root: адрес экрана или домашняя папка относятся к другому пользователю.')
+    if os.getenv('DISPLAY') and display_identity(os.getenv('DISPLAY')) != display_identity(environment['DISPLAY']):
+        raise SetupError('Экран терминала отличается от экрана рабочего стола root. Запусти команду в терминале этого рабочего стола.')
+    # su/sudo can retain another HOME. After verifying the desktop's real UID,
+    # use that account's directories instead of creating credentials in that HOME.
+    home = Path(pwd.getpwuid(uid).pw_dir)
+    environment['HOME'] = str(home)
+    for key, suffix in [('XDG_CONFIG_HOME', '.config'), ('XDG_DATA_HOME', '.local/share'), ('XDG_CACHE_HOME', '.cache')]:
+        environment.setdefault(key, str(home / suffix))
     return environment
 
 

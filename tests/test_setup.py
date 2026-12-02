@@ -77,6 +77,35 @@ class BootstrapTests(unittest.TestCase):
                 (desktop/'environ').write_bytes(('DISPLAY='+display+'\0').encode())
             with self.assertRaises(client.SetupError):client.root_desktop_environment(proc,uid=os.getuid())
 
+    def test_default_x11_screen_aliases_refer_to_the_same_desktop(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {'DISPLAY': ':71.0'}):
+            proc=Path(directory);desktop=proc/'123';desktop.mkdir()
+            (desktop/'comm').write_text('xfce4-session\n')
+            (desktop/'environ').write_bytes(b'DISPLAY=:71\0')
+            self.assertEqual(client.root_desktop_environment(proc,uid=os.getuid())['DISPLAY'],':71')
+            for other in (':72',':71.1','localhost:71','example.test:71'):
+                with patch.dict(os.environ,{'DISPLAY':other}),self.assertRaises(client.SetupError):
+                    client.root_desktop_environment(proc,uid=os.getuid())
+
+    def test_inherited_home_is_replaced_only_after_verifying_desktop_identity(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {'DISPLAY': ':71', 'HOME': '/other-account', 'XDG_DATA_HOME': '/other-account/data'}):
+            proc=Path(directory);desktop=proc/'123';desktop.mkdir()
+            (desktop/'comm').write_text('xfce4-session\n')
+            (desktop/'environ').write_bytes(b'DISPLAY=:71\0')
+            environment=client.root_desktop_environment(proc,uid=os.getuid())
+            expected=Path(client.pwd.getpwuid(os.getuid()).pw_dir)
+            self.assertEqual(environment['HOME'],str(expected))
+            self.assertEqual(environment['XDG_DATA_HOME'],str(expected/'.local/share'))
+            self.assertEqual(os.environ['HOME'],'/other-account')
+            with self.assertRaises(client.SetupError):client.root_desktop_environment(proc,uid=os.getuid()+1)
+
+    def test_missing_terminal_display_uses_the_unique_desktop_of_the_same_user(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {'DISPLAY': ''}):
+            proc=Path(directory);desktop=proc/'123';desktop.mkdir()
+            (desktop/'comm').write_text('xfce4-session\n')
+            (desktop/'environ').write_bytes(b'DISPLAY=:71\0')
+            self.assertEqual(client.root_desktop_environment(proc,uid=os.getuid())['DISPLAY'],':71')
+
     def test_root_autologin_keeps_account_checks_and_is_restricted_to_root(self):
         original='# Original distro policy\nauth required pam_succeed_if.so user != root quiet_success\nauth required pam_permit.so\n@include common-account\n@include common-session\n'
         profile=client.root_autologin_profile(original)

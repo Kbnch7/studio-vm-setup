@@ -5,13 +5,13 @@
 ## Установка
 
 ```bash
-sudo apt-get update && sudo apt-get install -y curl ca-certificates python3 && mkdir -p "$HOME/.cache/studio-vm-setup" && curl -fsSL https://raw.githubusercontent.com/Kbnch7/studio-vm-setup/v1.0.1/setup.sh -o "$HOME/.cache/studio-vm-setup/setup.sh" && bash "$HOME/.cache/studio-vm-setup/setup.sh"
+sudo apt-get update && sudo apt-get install -y curl ca-certificates python3 && mkdir -p "$HOME/.cache/studio-vm-setup" && curl -fsSL https://raw.githubusercontent.com/Kbnch7/studio-vm-setup/v1.0.2/setup.sh -o "$HOME/.cache/studio-vm-setup/setup.sh" && bash "$HOME/.cache/studio-vm-setup/setup.sh"
 ```
 
 Если рабочий стол VM уже открыт под **root**, вставьте в его терминал эту команду:
 
 ```bash
-apt-get update && apt-get install -y curl ca-certificates python3 && mkdir -p "$HOME/.cache/studio-vm-setup" && curl -fsSL https://raw.githubusercontent.com/Kbnch7/studio-vm-setup/v1.0.1/setup.sh -o "$HOME/.cache/studio-vm-setup/setup.sh" && bash "$HOME/.cache/studio-vm-setup/setup.sh"
+apt-get update && apt-get install -y curl ca-certificates python3 && mkdir -p "$HOME/.cache/studio-vm-setup" && curl -fsSL https://raw.githubusercontent.com/Kbnch7/studio-vm-setup/v1.0.2/setup.sh -o "$HOME/.cache/studio-vm-setup/setup.sh" && bash "$HOME/.cache/studio-vm-setup/setup.sh"
 ```
 
 В root-режиме sudo не требуется. Агент запускается с правами root внутри VM, файлы подключения хранятся в его домашней папке. Для автоматического входа создаётся отдельный PAM-профиль LightDM только для root; исходный профиль дистрибутива сохраняется. Его проверка выполняется установщиком до изменения настройки автологина. Установка продолжится в текущем сеансе без автоматической перезагрузки.
