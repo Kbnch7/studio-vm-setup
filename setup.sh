@@ -49,6 +49,12 @@ class SetupError(RuntimeError):
     pass
 
 
+class NoCloudRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, request, response, code, message, headers, new_url):
+        # urllib otherwise forwards Authorization to a redirected destination.
+        raise SetupError('Облако перенаправило защищённый запрос. Проверь адрес сервера.')
+
+
 def progress(message):
     print(message, flush=True)
 
@@ -140,7 +146,7 @@ class Cloud:
         self.base_url = base_url.rstrip('/')
         context = ssl.create_default_context()
         context.set_alpn_protocols(['http/1.1'])
-        self.opener = opener or urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context))
+        self.opener = opener or urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context), NoCloudRedirect())
 
     def request(self, path, token=None, data=None):
         headers = {'Content-Type': 'application/json', 'Cache-Control': 'no-store'}
@@ -255,6 +261,8 @@ def decrypt_package(metadata, key_response, encrypted, target):
     try:
         key = base64.b64decode(key_response['key'], validate=True)
         if key_response['release'] != metadata['release'] or len(key) != 32:
+            raise ValueError()
+        if encrypted.stat().st_size != metadata['cipher_bytes']:
             raise ValueError()
         payload = encrypted.read_bytes()
         if len(payload) != metadata['cipher_bytes'] or hashlib.sha256(payload).hexdigest() != metadata['cipher_sha256']:

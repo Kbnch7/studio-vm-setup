@@ -8,10 +8,12 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 import urllib.error
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -53,6 +55,31 @@ class BootstrapTests(unittest.TestCase):
         handlers = build.call_args.args
         self.assertEqual(handlers[0].proxies, {})
         self.assertTrue(handlers[1]._context.check_hostname)
+
+    def test_cloud_redirect_cannot_forward_device_credentials(self):
+        received = []
+        class Redirect(BaseHTTPRequestHandler):
+            def do_GET(self):
+                received.append(self.path)
+                self.send_response(302)
+                self.send_header('Location', '/capture-device-token')
+                self.end_headers()
+            def log_message(self, *_):
+                pass
+        server = HTTPServer(('127.0.0.1', 0), Redirect)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            cloud = client.Cloud('https://cloud.test')
+            # Use loopback HTTP only in this test to exercise urllib's redirect transport.
+            cloud.base_url = 'http://127.0.0.1:' + str(server.server_port)
+            with self.assertRaises(client.SetupError):
+                cloud.request('desktop-device/installer', token='test-private-device-token')
+            self.assertEqual(received, ['/api/desktop-device/installer'])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
 
     def test_valid_package_is_verified_before_extracting_any_application_code(self):
         plain, payload, metadata, key = package()
