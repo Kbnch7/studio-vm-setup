@@ -56,6 +56,23 @@ class NoCloudRedirect(urllib.request.HTTPRedirectHandler):
         raise SetupError('Облако перенаправило защищённый запрос. Проверь адрес сервера.')
 
 
+def transport_message(error):
+    reason = error.reason if isinstance(error, urllib.error.URLError) else error
+    if isinstance(reason, ssl.SSLCertVerificationError):
+        return 'Не удалось проверить сертификат облака. Проверь дату и время в VM и обновление ca-certificates.'
+    if isinstance(reason, socket.gaierror):
+        return 'Не удалось определить адрес облака. Проверь DNS в виртуалке.'
+    if isinstance(reason, ConnectionRefusedError):
+        return 'Сервер облака отклонил соединение. Сайт может быть временно недоступен.'
+    if isinstance(reason, TimeoutError):
+        if 'handshake' in str(reason).lower():
+            return 'Истекло время установки защищённого соединения с облаком.'
+        return 'Сервер облака не ответил вовремя. Интернет может работать, даже если этот сервер недоступен из VM.'
+    if isinstance(reason, ssl.SSLError):
+        return 'Не удалось установить защищённое соединение с облаком.'
+    return 'Соединение с облаком прервалось до завершения запроса.'
+
+
 def progress(message):
     print(message, flush=True)
 
@@ -180,7 +197,7 @@ def preflight(args):
 def install_dependencies(version, skip_upgrade):
     packages = ['curl', 'unzip', 'ca-certificates', 'python3', 'python3-cryptography', 'python3-gi',
                 'python3-pyatspi', 'python3-dbus', 'gir1.2-gtk-3.0', 'at-spi2-core', 'dbus-x11',
-                'wmctrl', 'x11-utils', 'x11-xserver-utils', 'xfconf', 'tesseract-ocr', 'tesseract-ocr-eng',
+                'wmctrl', 'x11-utils', 'x11-xserver-utils', 'xfconf', 'libglib2.0-bin', 'tesseract-ocr', 'tesseract-ocr-eng',
                 'gcc', 'make', 'libc6-dev', 'libgl1', 'libegl1', 'libopengl0', 'libxkbcommon-x11-0',
                 'libxcb-cursor0', 'libpulse0', 'libasound2t64' if version >= 13 else 'libasound2']
     if os.geteuid() == 0:
@@ -199,9 +216,14 @@ class Cloud:
         if parts.scheme != 'https' or not parts.hostname or parts.username or parts.password or parts.query or parts.fragment or parts.path not in {'', '/'}:
             raise SetupError('Для облака нужен корневой адрес HTTPS без пароля и параметров.')
         self.base_url = base_url.rstrip('/')
+        self.custom_opener = opener is not None
+        self.opener = opener or self.new_opener()
+
+    @staticmethod
+    def new_opener():
         context = ssl.create_default_context()
         context.set_alpn_protocols(['http/1.1'])
-        self.opener = opener or urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context), NoCloudRedirect())
+        return urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context), NoCloudRedirect())
 
     def request(self, path, token=None, data=None):
         headers = {'Content-Type': 'application/json', 'Cache-Control': 'no-store'}
@@ -219,34 +241,102 @@ class Cloud:
                     return json.loads(raw)
             except urllib.error.HTTPError:
                 raise
-            except (urllib.error.URLError, TimeoutError, OSError):
-                if attempt:
-                    raise SetupError('Нет устойчивого соединения с облаком. Повтори команду; подключение сохранено.') from None
+            except (urllib.error.URLError, TimeoutError, OSError) as error:
+                reason = error.reason if isinstance(error, urllib.error.URLError) else error
+                if attempt or isinstance(reason, ssl.SSLCertVerificationError):
+                    raise SetupError(transport_message(error) + ' Повтори ту же команду установки; сохранённое подключение продолжится.') from None
+                progress('Облако пока не ответило. Повторяем запрос с тем же подключением…')
+                if not self.custom_opener:
+                    self.opener = self.new_opener()
                 time.sleep(1)
         raise SetupError('Облако не ответило.')
 
-    def download(self, metadata, token, target):
+    def download(self, metadata, token, target, cache=None):
         release = metadata['release']
-        request = urllib.request.Request(self.base_url + '/api/desktop-device/installer/' + release + '/archive',
-            headers={'Authorization': 'Bearer ' + token, 'Cache-Control': 'no-store'})
+        if target.is_symlink():
+            raise SetupError('Небезопасный путь скачивания пакета.')
+        saved = private_directory(cache) / (release + '.enc') if cache is not None else target
+        partial = saved.with_suffix('.partial')
+        expected = metadata['cipher_bytes']
+
+        def digest(path):
+            with path.open('rb') as stream:
+                return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+        def check_path(path):
+            if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_uid != os.getuid())):
+                raise SetupError('Небезопасный файл кэша установки.')
+            if path.exists():
+                path.chmod(0o600)
+
+        def finish():
+            if saved != target:
+                with saved.open('rb') as incoming, target.open('xb') as output:
+                    target.chmod(0o600)
+                    shutil.copyfileobj(incoming, output)
+
+        check_path(saved); check_path(partial)
+        if saved.exists():
+            if saved.stat().st_size == expected and digest(saved) == metadata['cipher_sha256']:
+                progress('Защищённый пакет уже скачан. Проверка кэша пройдена.')
+                finish(); return
+            saved.unlink()
+        if partial.exists() and (partial.stat().st_size > expected or
+                (partial.stat().st_size == expected and digest(partial) != metadata['cipher_sha256'])):
+            partial.unlink()
+        if partial.exists() and partial.stat().st_size == expected:
+            partial.replace(saved); finish(); return
         started = last_report = time.monotonic()
-        digest, received = hashlib.sha256(), 0
-        with self.opener.open(request, timeout=20) as response, target.open('xb') as output:
-            target.chmod(0o600)
-            while chunk := response.read(1024 * 1024):
-                received += len(chunk)
-                if received > metadata['cipher_bytes'] or received > MAX_PACKAGE_BYTES + 16:
-                    raise SetupError('Размер пакета не соответствует данным облака.')
-                output.write(chunk)
-                digest.update(chunk)
-                now = time.monotonic()
-                if now - started > 600:
-                    raise SetupError('Скачивание заняло больше 10 минут. Проверь интернет и повтори команду.')
-                if now - last_report >= 3:
-                    progress(f'Скачиваем защищённый пакет: {received // (1024 * 1024)} МБ…')
-                    last_report = now
-        if received != metadata['cipher_bytes'] or digest.hexdigest() != metadata['cipher_sha256']:
-            raise SetupError('Контрольная сумма защищённого пакета не совпала. Установка остановлена.')
+        for attempt in range(4):
+            offset = partial.stat().st_size if partial.exists() else 0
+            headers = {'Authorization': 'Bearer ' + token, 'Cache-Control': 'no-store'}
+            if offset:
+                headers['Range'] = f'bytes={offset}-'
+                progress(f'Продолжаем скачивание с {offset // (1024 * 1024)} МБ из {expected // (1024 * 1024)} МБ…')
+            request = urllib.request.Request(self.base_url + '/api/desktop-device/installer/' + release + '/archive', headers=headers)
+            try:
+                with self.opener.open(request, timeout=30) as response:
+                    if response.status == 206:
+                        match = re.fullmatch(r'bytes ([0-9]+)-([0-9]+)/([0-9]+)', response.headers.get('Content-Range', ''))
+                        if not match or int(match[1]) != offset or int(match[3]) != expected or not offset <= int(match[2]) < expected:
+                            raise SetupError('Облако вернуло неверный диапазон пакета. Установка остановлена.')
+                    elif response.status == 200:
+                        offset = 0  # A server without Range support sends a complete new copy.
+                    else:
+                        raise SetupError('Облако вернуло неподдерживаемый ответ при скачивании.')
+                    received = offset
+                    with partial.open('ab' if offset else 'wb') as output:
+                        partial.chmod(0o600)
+                        while chunk := response.read(64 * 1024):
+                            received += len(chunk)
+                            if received > expected or received > MAX_PACKAGE_BYTES + 16:
+                                raise SetupError('Размер пакета не соответствует данным облака.')
+                            output.write(chunk)
+                            now = time.monotonic()
+                            if now - started > 1800:
+                                raise SetupError('Скачивание заняло больше 30 минут. Скачанная часть сохранена: повтори ту же команду установки.')
+                            if now - last_report >= 3:
+                                progress(f'Скачиваем защищённый пакет: {received // (1024 * 1024)} из {expected // (1024 * 1024)} МБ…')
+                                last_report = now
+                if received == expected:
+                    if digest(partial) != metadata['cipher_sha256']:
+                        partial.unlink()
+                        raise SetupError('Контрольная сумма защищённого пакета не совпала. Установка остановлена.')
+                    partial.replace(saved); finish(); return
+                error = OSError('Incomplete archive transfer')
+            except urllib.error.HTTPError:
+                raise
+            except (urllib.error.URLError, TimeoutError, OSError) as caught:
+                error = caught
+                reason = caught.reason if isinstance(caught, urllib.error.URLError) else caught
+                if isinstance(reason, ssl.SSLCertVerificationError):
+                    raise SetupError(transport_message(caught)) from None
+            if attempt == 3:
+                raise SetupError(transport_message(error) + ' Скачанная часть сохранена. Повтори ту же команду установки.') from None
+            progress('Передача пакета прервалась. Скачанная часть сохранена, дозагружаем…')
+            if not self.custom_opener:
+                self.opener = self.new_opener()
+            time.sleep(1)
 
 
 def validate_metadata(metadata):
@@ -476,7 +566,7 @@ def main(argv=None):
         with tempfile.TemporaryDirectory(prefix='private-', dir=cache) as directory:
             work = Path(directory)
             progress('3/5. Скачиваем и проверяем зашифрованное приложение…')
-            cloud.download(metadata, remote['token'], work / 'package.enc')
+            cloud.download(metadata, remote['token'], work / 'package.enc', cache=cache / 'artifacts')
             key = cloud.request('desktop-device/installer/' + metadata['release'] + '/key', token=remote['token'], data={})
             decrypt_package(metadata, key, work / 'package.enc', work / 'package.zip')
             key.clear()
@@ -512,8 +602,13 @@ if __name__ == '__main__':
     except KeyboardInterrupt:
         print('\nНастройка прервана. Сохранённое подключение можно продолжить той же командой.', file=sys.stderr)
         raise SystemExit(130)
-    except (SetupError, urllib.error.HTTPError, zipfile.BadZipFile, json.JSONDecodeError, OSError) as error:
-        message = str(error) if isinstance(error, SetupError) else 'Настройка не завершена. Проверь сеть и повтори команду.'
+    except (RuntimeError, urllib.error.HTTPError, zipfile.BadZipFile, json.JSONDecodeError, OSError) as error:
+        if isinstance(error, RuntimeError):
+            message = str(error)
+        elif isinstance(error, urllib.error.HTTPError):
+            message = f'Облако вернуло HTTP {error.code}. Повтори ту же команду; сохранённое подключение продолжится.'
+        else:
+            message = 'Настройка не завершена. Скачанная часть и подключение сохранены: повтори ту же команду.'
         print('Ошибка: ' + message, file=sys.stderr)
         raise SystemExit(1)
 STUDIO_BOOTSTRAP_PYTHON

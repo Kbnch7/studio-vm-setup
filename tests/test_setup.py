@@ -47,6 +47,7 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(calls[0], ['apt-get', 'update'])
         self.assertTrue(all('sudo' not in args for args in calls))
         self.assertIn('pamtester', calls[-1])
+        self.assertIn('libglib2.0-bin', calls[-1])
 
     def test_regular_user_still_uses_sudo(self):
         with patch.object(client.os, 'geteuid', return_value=1000), patch.object(client, 'run') as command:
@@ -146,6 +147,58 @@ class BootstrapTests(unittest.TestCase):
         handlers = build.call_args.args
         self.assertEqual(handlers[0].proxies, {})
         self.assertTrue(handlers[1]._context.check_hostname)
+
+    def test_interrupted_archive_is_resumed_from_saved_bytes(self):
+        payload=package()[1];requests=[]
+        class Archive(BaseHTTPRequestHandler):
+            def do_GET(self):
+                value=self.headers.get('Range');requests.append(value)
+                offset=int(value.removeprefix('bytes=').removesuffix('-')) if value else 0
+                self.send_response(206 if offset else 200)
+                if offset:self.send_header('Content-Range',f'bytes {offset}-{len(payload)-1}/{len(payload)}')
+                self.send_header('Content-Length',str(len(payload)-offset));self.end_headers()
+                # The first response closes early despite advertising the full body.
+                self.wfile.write(payload[offset:] if offset else payload[:50]);self.wfile.flush()
+                self.close_connection=True
+            def log_message(self,*_):pass
+        server=HTTPServer(('127.0.0.1',0),Archive);thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as directory,patch.object(client.time,'sleep'):
+                root=Path(directory);cloud=client.Cloud('https://cloud.test');cloud.base_url=f'http://127.0.0.1:{server.server_port}'
+                metadata={'release':'a'*64,'cipher_bytes':len(payload),'cipher_sha256':hashlib.sha256(payload).hexdigest()}
+                cloud.download(metadata,'fake-device-token',root/'archive.enc',cache=root/'cache')
+                self.assertEqual((root/'archive.enc').read_bytes(),payload)
+                self.assertEqual(requests,[None,'bytes=50-'])
+                self.assertEqual((root/'cache'/('a'*64+'.enc')).stat().st_mode&0o777,0o600)
+                # A verified complete cache never opens the network a second time.
+                cloud.opener=Mock();cloud.download(metadata,'fake-device-token',root/'second.enc',cache=root/'cache')
+                cloud.opener.open.assert_not_called();self.assertEqual((root/'second.enc').read_bytes(),payload)
+        finally:server.shutdown();server.server_close();thread.join(timeout=2)
+
+    def test_wrong_range_is_rejected_before_combining_or_executing_a_package(self):
+        payload=package()[1]
+        response=io.BytesIO(payload);response.status=206;response.headers={'Content-Range':f'bytes 0-{len(payload)-1}/{len(payload)}'}
+        opener=Mock();opener.open.return_value=response
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);cache=root/'cache';cache.mkdir();partial=cache/('a'*64+'.partial');partial.write_bytes(payload[:50])
+            metadata={'release':'a'*64,'cipher_bytes':len(payload),'cipher_sha256':hashlib.sha256(payload).hexdigest()}
+            with self.assertRaises(client.SetupError):client.Cloud('https://cloud.test',opener=opener).download(metadata,'fake-token',root/'archive.enc',cache=cache)
+            self.assertFalse((root/'archive.enc').exists());self.assertEqual(partial.read_bytes(),payload[:50])
+
+    def test_a_server_ignoring_range_restarts_without_appending_mixed_bytes(self):
+        payload=package()[1];response=io.BytesIO(payload);response.status=200;response.headers={}
+        opener=Mock();opener.open.return_value=response
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);cache=root/'cache';cache.mkdir();(cache/('a'*64+'.partial')).write_bytes(b'wrong-old-prefix')
+            metadata={'release':'a'*64,'cipher_bytes':len(payload),'cipher_sha256':hashlib.sha256(payload).hexdigest()}
+            client.Cloud('https://cloud.test',opener=opener).download(metadata,'fake-token',root/'archive.enc',cache=cache)
+            self.assertEqual((root/'archive.enc').read_bytes(),payload)
+
+    def test_certificate_failure_is_reported_without_retries_or_secret_details(self):
+        secret='private-data-not-for-logs'
+        opener=Mock();opener.open.side_effect=urllib.error.URLError(client.ssl.SSLCertVerificationError(secret))
+        with self.assertRaises(client.SetupError) as caught:client.Cloud('https://cloud.test',opener=opener).request('health')
+        self.assertIn('сертификат',str(caught.exception));self.assertNotIn(secret,str(caught.exception));self.assertEqual(opener.open.call_count,1)
 
     def test_cloud_redirect_cannot_forward_device_credentials(self):
         received = []
